@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "verge3d-mcp"
+version = "0.1.0"
+description = "Comprehensive Model Context Protocol (MCP) server for Verge3D (App Manager, Blender Add-on, Puzzles, glTF/KTX2/LZMA pipeline, Native/SCORM packaging, and Verge3D Network)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Tinkerbrains Studio" }
+]
+keywords = ["verge3d", "mcp", "blender", "webgl", "gltf", "3d", "puzzles"]
+dependencies = [
+    "mcp>=1.6.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+verge3d-mcp = "verge3d_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/verge3d_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
