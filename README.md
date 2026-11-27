@@ -48,7 +48,7 @@ A comprehensive **Model Context Protocol (MCP)** server for **Verge3D** (tested 
 | Tool | Description |
 |---|---|
 | `verge3d_puzzles_read` | Summarize `visual_logic.xml` (tabs, variables, procedures, init settings, block counts), backups, and optional raw XML/JS |
-| `verge3d_puzzles_save` | Validate XML and save `visual_logic.xml` + `visual_logic.js` via `/storage/xml` (auto-backs up previous XML) |
+| `verge3d_puzzles_save` | Validate and save `visual_logic.xml` via `/storage/xml` (auto-backs up previous XML). Leaves `visual_logic.js` untouched unless `js_content` is given; re-save in the Puzzles editor to recompile |
 | `verge3d_puzzles_restore_backup` | Restore a timestamped backup from `v3d_app_data/puzzles_backup/` |
 | `verge3d_puzzles_library` | Browse built-in `puzzles/library.xml` or manage user `my_library.xml` snippets |
 | `verge3d_puzzles_plugins` | List installed Puzzles plugins, read `.plug`/`.block` source, or scaffold custom plugins |
@@ -66,7 +66,7 @@ A comprehensive **Model Context Protocol (MCP)** server for **Verge3D** (tested 
 | `verge3d_blender_configure_material` | Configure material blend mode, transparency hack, render side, depth, `gltf_compat`, image KTX2 mode, texture anisotropy, and noise settings |
 | `verge3d_blender_configure_light` | Configure light shadow/CSM settings and LightProbe custom influence/intensity/falloff |
 | `verge3d_blender_add_clipping_plane` | Create or configure a Verge3D Clipping Plane Empty (with optional filled cross-section) |
-| `verge3d_blender_scene_maintenance` | Apply Verge3D scene compatibility fixes and/or batch re-export all `.blend` files in an app or folder |
+| `verge3d_blender_scene_maintenance` | Apply Verge3D's scene compatibility fixes (GGX, node groups, legacy Disable Shadow nodes, sun threshold); batch re-export only with `reexport=True` or `reexport_folder` |
 
 ### 6. glTF/GLB Scene Analysis & Asset Optimization
 | Tool | Description |
@@ -82,7 +82,7 @@ A comprehensive **Model Context Protocol (MCP)** server for **Verge3D** (tested 
 | `verge3d_create_native_app` | Build desktop **Electron** or mobile **Cordova** ZIP packages |
 | `verge3d_create_scorm_package` | Build **SCORM 1.2** LMS e-learning ZIP packages |
 | `verge3d_network` | Manage Verge3D Network cloud hosting (`status`, `upload`, `download`, `delete`, `progress`, `cancel`) |
-| `verge3d_asset_store` | Browse/search official Verge3D Asset Store demos and download/install locally |
+| `verge3d_asset_store` | Browse/search Asset Store items for your Verge3D flavor and download/install free demos (pass the item's `download_url`) |
 | `verge3d_integration_snippets` | Generate `<iframe>` embed HTML, `ExternalInterface` JS boilerplate, and locate bundled WordPress (`verge3d.zip`) and Shopify Liquid files |
 
 ### MCP Resources & Prompts
@@ -140,6 +140,13 @@ Headless Blender CLI mode works immediately with zero setup. If you also want ag
 1. Open Blender → **Edit → Preferences → Add-ons → Install from Disk**.
 2. Select `blender_addon/verge3d_mcp_bridge.py` and enable **Verge3D MCP Bridge**.
 3. Open the 3D Viewport sidebar (`N`) → **Verge3D MCP** tab → click **Start Verge3D MCP Bridge**.
+
+> **Security:** while running, the bridge executes any Python code sent to `127.0.0.1:<port>` inside Blender, without authentication. It only listens on loopback, but any program on your computer can use it. Stop it when not needed.
+
+> **Headless edits vs. open files:** headless tools refuse to save a `.blend` that is currently open in the live bridge session (it would be overwritten underneath you). Use `use_live_blender=True` for files you have open.
+
+### Error reporting
+All tools report failures as MCP tool errors with a readable message (e.g. missing app, unknown Blender property, App Manager error dialog text), so agents can correct their call.
 
 ---
 

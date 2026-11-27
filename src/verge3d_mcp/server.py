@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 import json
-from typing import Any
+import math
+from typing import Any, Awaitable, Callable
+
+import httpx
 
 try:
     from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:  # pragma: no cover - fallback for mcp 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
+    from mcp.server.fastmcp.exceptions import ToolError  # type: ignore[no-redef]
 
-from .app_manager import AppManagerClient
+from .app_manager import AppManagerClient, AppManagerError
 from .apps import get_app_details, list_local_apps, list_templates, manage_app_files
 from .assets import (
     compose_single_html,
@@ -20,6 +26,7 @@ from .assets import (
     inspect_gltf_asset,
 )
 from .blender_bridge import (
+    BlenderBridgeError,
     blender_add_clipping_plane,
     blender_configure_camera,
     blender_configure_export,
@@ -63,8 +70,64 @@ def _ctx() -> tuple[Verge3DConfig, AppManagerClient]:
     return cfg, AppManagerClient(cfg)
 
 
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats (Blender uses inf for unbounded limits) with strings,
+    because NaN/Infinity are not valid JSON and break strict client parsers."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _json(data: Any) -> str:
-    return json.dumps(data, indent=2, default=str)
+    return json.dumps(_json_safe(data), indent=2, default=str, allow_nan=False)
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Turn any exception into an actionable message for the calling agent."""
+    if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout):
+        url = load_config().app_manager_url
+        return (
+            f"Cannot reach the Verge3D App Manager at {url}. Start it with "
+            "verge3d_server_control(action='start') or check VERGE3D_HOST/VERGE3D_PORT."
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return f"Request to the Verge3D App Manager timed out: {exc!r}"
+    if isinstance(exc, httpx.HTTPError):
+        return f"HTTP error talking to the Verge3D App Manager: {exc}"
+    if isinstance(exc, AppManagerError | BlenderBridgeError):
+        return str(exc)
+    if isinstance(exc, KeyError):
+        return f"Not found: {exc.args[0] if exc.args else exc}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def tool(*dargs: Any, **dkwargs: Any) -> Callable[[Callable[..., Awaitable[str]]], Any]:
+    """Register an MCP tool whose failures are reported to the agent.
+
+    The MCP SDK hides the message of any exception that is not a ToolError
+    (the agent only sees 'Error executing tool X'), so every domain error is
+    converted into a ToolError carrying a readable explanation.
+    """
+
+    def deco(fn: Callable[..., Awaitable[str]]) -> Any:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> str:
+            try:
+                return await fn(*args, **kwargs)
+            except ToolError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - deliberately reported to the agent
+                raise ToolError(_describe_error(exc)) from exc
+
+        return mcp.tool(*dargs, **dkwargs)(wrapper)
+
+    return deco
 
 
 # ===========================================================================
@@ -72,7 +135,7 @@ def _json(data: Any) -> str:
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_server_status() -> str:
     """Get comprehensive Verge3D environment status: App Manager server health, version, flavor, apps folder, engine path, preview dir, Blender executable, toktx availability, and live Blender bridge status."""
     cfg, client = _ctx()
@@ -85,7 +148,7 @@ async def verge3d_server_status() -> str:
     return _json(status)
 
 
-@mcp.tool()
+@tool()
 async def verge3d_server_control(action: str, wait_seconds: float = 10.0) -> str:
     """Start, stop, or restart the local Verge3D App Manager server.
 
@@ -104,7 +167,7 @@ async def verge3d_server_control(action: str, wait_seconds: float = 10.0) -> str
     raise ValueError("action must be 'start', 'stop', or 'restart'.")
 
 
-@mcp.tool()
+@tool()
 async def verge3d_server_logs(tail: int = 100) -> str:
     """Fetch recent log lines from the running Verge3D App Manager server (/log).
 
@@ -116,7 +179,7 @@ async def verge3d_server_logs(tail: int = 100) -> str:
     return _json({"line_count": len(lines), "lines": lines})
 
 
-@mcp.tool()
+@tool()
 async def verge3d_global_settings(
     action: str = "get",
     updates: dict[str, Any] | None = None,
@@ -142,7 +205,7 @@ async def verge3d_global_settings(
         safe = dict(settings)
         if safe.get("licenseKey"):
             key = str(safe["licenseKey"])
-            safe["licenseKey"] = key[:6] + "..." + key[-6:] if len(key) > 12 else "***"
+            safe["licenseKey"] = ("***" + key[-4:]) if len(key) > 8 else "***"
         if safe.get("proxyPass"):
             safe["proxyPass"] = "***"
         return _json({"settings_path": str(cfg.settings_json_path), "settings": safe})
@@ -153,7 +216,7 @@ async def verge3d_global_settings(
     raise ValueError("action must be 'get' or 'update'.")
 
 
-@mcp.tool()
+@tool()
 async def verge3d_activate_license(license_key: str) -> str:
     """Activate a Verge3D license key via App Manager (/enterkey).
 
@@ -169,7 +232,7 @@ async def verge3d_activate_license(license_key: str) -> str:
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_list_apps() -> str:
     """List all local Verge3D applications with their directories, HTML/glTF/blend/max/maya files, Puzzles status, and App Manager URLs."""
     cfg, client = _ctx()
@@ -190,7 +253,7 @@ async def verge3d_list_apps() -> str:
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_get_app_info(app_name: str) -> str:
     """Inspect a specific Verge3D application in detail: template metadata, installed runtime modules (v3d, ammo, basis_transcoder, opentype), main files, puzzles backups, PWA status, disk size, and preview URLs.
 
@@ -201,14 +264,14 @@ async def verge3d_get_app_info(app_name: str) -> str:
     return _json(get_app_details(cfg, app_name))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_list_templates() -> str:
     """List available Verge3D application templates (Standard Light, Standard Dark, Blank Scene, Code-Based, plus any custom templates)."""
     cfg, _ = _ctx()
     return _json(list_templates(cfg))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_create_app(
     app_name: str,
     template_name: str = "Standard Light",
@@ -240,7 +303,7 @@ async def verge3d_create_app(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_delete_app(app_name: str) -> str:
     """Safely delete a Verge3D application by moving its folder to the OS Trash / Recycle Bin via App Manager (/delete).
 
@@ -251,7 +314,7 @@ async def verge3d_delete_app(app_name: str) -> str:
     return _json(await client.delete_app(app_name))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_update_app(
     app_name: str,
     check_only: bool = False,
@@ -280,7 +343,7 @@ async def verge3d_update_app(
     return _json(await client.update_app(app_name, modules=modules, files=files))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_export_app_zip(app_name: str, save_to: str | None = None) -> str:
     """Create a ZIP archive of a Verge3D application via App Manager (/storage/create_app_zip) and optionally download it to a local path.
 
@@ -292,7 +355,7 @@ async def verge3d_export_app_zip(app_name: str, save_to: str | None = None) -> s
     return _json(await client.create_app_zip(app_name, save_to=save_to))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_import_app_zip(zip_path: str) -> str:
     """Import a Verge3D application ZIP archive into the local applications folder via App Manager (/storage/drop_app_zip).
 
@@ -303,7 +366,7 @@ async def verge3d_import_app_zip(zip_path: str) -> str:
     return _json(await client.import_app_zip(zip_path))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_app_files(
     app_name: str,
     action: str,
@@ -327,7 +390,7 @@ async def verge3d_app_files(
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_get_app_settings(app_name: str) -> str:
     """Read all parsed Verge3D Application Settings for an app (HTML title/description/favicons, Preloader logo/bar/colors, UI buttons, Annotations colors/font, OpenGraph/Twitter sharing, WebGL error message/image, PWA webAppName & offlinePWA).
 
@@ -338,7 +401,7 @@ async def verge3d_get_app_settings(app_name: str) -> str:
     return _json({"app_name": app_name, "settings": await client.get_app_settings(app_name)})
 
 
-@mcp.tool()
+@tool()
 async def verge3d_update_app_settings(app_name: str, settings: dict[str, Any]) -> str:
     """Update Verge3D Application Settings via App Manager (/app_settings/save).
 
@@ -359,7 +422,7 @@ async def verge3d_update_app_settings(app_name: str, settings: dict[str, Any]) -
     return _json(await client.save_app_settings(app_name, settings))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_upload_app_image(app_name: str, image_path: str) -> str:
     """Upload an image (PNG, JPEG, WebP, or SVG) into an app's media/ folder via App Manager (/app_settings/save_image). Returns the /applications/<app>/media/<file> URL ready to pass into verge3d_update_app_settings.
 
@@ -371,7 +434,7 @@ async def verge3d_upload_app_image(app_name: str, image_path: str) -> str:
     return _json(await client.upload_app_image(app_name, image_path))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_update_service_worker(app_name: str) -> str:
     """Regenerate and bump the version of an app's offline PWA Service Worker cache (v3d_pwa_cache.js) via App Manager (/app_settings/update_worker).
 
@@ -387,7 +450,7 @@ async def verge3d_update_service_worker(app_name: str) -> str:
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_puzzles_read(
     app_name: str,
     include_xml: bool = False,
@@ -406,22 +469,28 @@ async def verge3d_puzzles_read(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_puzzles_save(
     app_name: str,
     xml_content: str,
-    js_content: str,
+    js_content: str | None = None,
     xml_filename: str = "visual_logic.xml",
     js_filename: str = "visual_logic.js",
 ) -> str:
-    """Validate XML and save visual_logic.xml and visual_logic.js via App Manager (/storage/xml), automatically creating a timestamped backup in v3d_app_data/puzzles_backup/.
+    """Validate and save Puzzles XML (visual_logic.xml) via App Manager (/storage/xml), automatically creating a timestamped backup in v3d_app_data/puzzles_backup/.
+
+    IMPORTANT: visual_logic.js is normally compiled by the Puzzles editor from the XML. Leave
+    js_content empty to keep the existing visual_logic.js untouched; then open the returned
+    puzzles_editor_url and click Save so the editor regenerates matching JS. Only pass
+    js_content if you deliberately want to replace the compiled code (it will NOT be checked
+    against the XML).
 
     Args:
         app_name: Application folder name.
         xml_content: Full well-formed Puzzles XML document.
-        js_content: Compiled or custom visual_logic.js code.
-        xml_filename: Target XML filename (default 'visual_logic.xml').
-        js_filename: Target JS filename (default 'visual_logic.js').
+        js_content: Optional replacement visual_logic.js code (omit to keep the current file).
+        xml_filename: Target XML filename inside the app folder (default 'visual_logic.xml').
+        js_filename: Target JS filename inside the app folder (default 'visual_logic.js').
     """
     cfg, client = _ctx()
     return _json(
@@ -437,7 +506,7 @@ async def verge3d_puzzles_save(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_puzzles_restore_backup(app_name: str, backup_filename: str) -> str:
     """Restore a timestamped Puzzles XML backup from v3d_app_data/puzzles_backup/.
 
@@ -449,7 +518,7 @@ async def verge3d_puzzles_restore_backup(app_name: str, backup_filename: str) ->
     return _json(restore_puzzles_backup(cfg, app_name, backup_filename))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_puzzles_library(
     action: str,
     category_name: str = "",
@@ -474,7 +543,7 @@ async def verge3d_puzzles_library(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_puzzles_plugins(
     action: str,
     plugin_name: str = "",
@@ -507,7 +576,7 @@ async def verge3d_puzzles_plugins(
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_inspect_scene(
     blend_path: str | None = None,
     app_name: str | None = None,
@@ -528,7 +597,7 @@ async def verge3d_blender_inspect_scene(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_export(
     export_format: str = "gltf",
     output_path: str | None = None,
@@ -564,7 +633,7 @@ async def verge3d_blender_export(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_sneak_peek(
     blend_path: str | None = None,
     app_name: str | None = None,
@@ -592,7 +661,7 @@ async def verge3d_blender_sneak_peek(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_configure_export(
     blend_path: str | None = None,
     app_name: str | None = None,
@@ -634,7 +703,7 @@ async def verge3d_blender_configure_export(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_configure_camera(
     camera_name: str,
     settings: dict[str, Any],
@@ -670,7 +739,7 @@ async def verge3d_blender_configure_camera(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_configure_object(
     object_name: str,
     settings: dict[str, Any] | None = None,
@@ -706,7 +775,7 @@ async def verge3d_blender_configure_object(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_configure_material(
     material_name: str | None = None,
     material_settings: dict[str, Any] | None = None,
@@ -748,7 +817,7 @@ async def verge3d_blender_configure_material(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_configure_light(
     light_name: str | None = None,
     shadow_settings: dict[str, Any] | None = None,
@@ -787,7 +856,7 @@ async def verge3d_blender_configure_light(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_add_clipping_plane(
     name: str = "ClippingPlane",
     location: list[float] | None = None,
@@ -847,9 +916,10 @@ async def verge3d_blender_add_clipping_plane(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_blender_scene_maintenance(
     apply_fixes: bool = True,
+    reexport: bool = False,
     reexport_folder: str | None = None,
     app_name: str | None = None,
     blend_path: str | None = None,
@@ -857,12 +927,18 @@ async def verge3d_blender_scene_maintenance(
     save_blend: bool = True,
     use_live_blender: bool = False,
 ) -> str:
-    """Apply Verge3D compatibility fixes (Principled BSDF GGX distribution, reset world sun_threshold) and/or batch re-export all .blend files in a folder or Verge3D app.
+    """Apply Verge3D's scene compatibility fixes (same as the add-on's re-export fixes: GGX on Principled BSDF incl. inside node groups, remove legacy 'Disable Shadow' node setups, reset world sun_threshold) and/or batch re-export .blend files.
+
+    Modes:
+      - Fixes only (default): target blend_path, app_name's main .blend, or the live scene.
+      - Batch re-export: set reexport=True with app_name (all .blend files in the app) or
+        pass reexport_folder. Existing .gltf/.glb next to each .blend are overwritten.
 
     Args:
-        apply_fixes: Run Verge3D scene compatibility fixes before exporting/saving.
-        reexport_folder: Optional folder path to batch re-export all .blend files within.
-        app_name: Verge3D app name (batch re-exports all .blend files inside the app).
+        apply_fixes: Run Verge3D scene compatibility fixes.
+        reexport: Re-export every .blend in app_name (or reexport_folder) after fixing.
+        reexport_folder: Folder whose .blend files should all be re-exported (implies reexport).
+        app_name: Verge3D app name.
         blend_path: Single .blend file to fix.
         force_glb: Export as .glb instead of .gltf during batch re-export.
         save_blend: Resave modified .blend files.
@@ -873,6 +949,7 @@ async def verge3d_blender_scene_maintenance(
         await blender_scene_maintenance(
             cfg,
             apply_fixes=apply_fixes,
+            reexport=reexport,
             reexport_folder=reexport_folder,
             app_name=app_name,
             blend_path=blend_path,
@@ -888,7 +965,7 @@ async def verge3d_blender_scene_maintenance(
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_inspect_gltf(
     file_path: str | None = None,
     app_name: str | None = None,
@@ -903,7 +980,7 @@ async def verge3d_inspect_gltf(
     return _json(inspect_gltf_asset(cfg, file_path=file_path, app_name=app_name))
 
 
-@mcp.tool()
+@tool()
 async def verge3d_compress_lzma(
     input_path: str,
     output_path: str | None = None,
@@ -923,7 +1000,7 @@ async def verge3d_compress_lzma(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_compress_ktx2(
     input_path: str,
     output_path: str | None = None,
@@ -950,7 +1027,7 @@ async def verge3d_compress_ktx2(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_compose_single_html(
     glb_path: str,
     output_html_path: str,
@@ -986,7 +1063,7 @@ async def verge3d_compose_single_html(
 # ===========================================================================
 
 
-@mcp.tool()
+@tool()
 async def verge3d_create_native_app(
     app_name: str,
     template_name: str = "electron",
@@ -1038,7 +1115,7 @@ async def verge3d_create_native_app(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_create_scorm_package(
     app_name: str,
     course_name: str | None = None,
@@ -1069,7 +1146,7 @@ async def verge3d_create_scorm_package(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_network(
     action: str,
     app_name: str | None = None,
@@ -1082,7 +1159,7 @@ async def verge3d_network(
         action: One of 'status' (list cloud files), 'upload' (publish app to CDN), 'download' (download keys to local apps dir), 'delete' (delete cloud keys), 'progress', or 'cancel'.
         app_name: Verge3D app name (required for 'upload').
         as_zip: If True during 'upload', upload as a single ZIP archive instead of live web files.
-        keys: S3 object keys from 'status' (required for 'delete' or 'download').
+        keys: Full S3 object keys exactly as returned in 'status' -> keys (required for 'delete' or 'download').
     """
     _, client = _ctx()
     return _json(
@@ -1092,33 +1169,36 @@ async def verge3d_network(
     )
 
 
-@mcp.tool()
+@tool()
 async def verge3d_asset_store(
     action: str = "list",
     query: str = "",
     category: str = "",
+    download_url: str = "",
     demo_url: str = "",
 ) -> str:
-    """Browse/search official Verge3D Asset Store demo applications or download & install one into the local applications folder.
+    """Browse/search official Verge3D Asset Store items for this Verge3D flavor, or download & install a free demo into the local applications folder.
 
     Args:
         action: 'list' or 'download'.
-        query: Search substring for 'list'.
-        category: Optional category filter for 'list'.
-        demo_url: Exact demo archive URL returned by 'list' (required for 'download').
+        query: Search substring for 'list' (matches title/description).
+        category: Optional filter for 'list' on item type (e.g. 'demo', 'library').
+        download_url: The 'download_url' of an item from 'list' whose downloadable=true (required for 'download').
+        demo_url: Deprecated alias of download_url.
     """
     _, client = _ctx()
     act = action.lower().strip()
     if act == "list":
         return _json(await client.asset_store_list(query=query, category=category))
     if act == "download":
-        if not demo_url:
-            raise ValueError("demo_url is required for action='download'.")
-        return _json(await client.asset_store_download(demo_url))
+        url = download_url or demo_url
+        if not url:
+            raise ValueError("download_url is required for action='download'.")
+        return _json(await client.asset_store_download(url))
     raise ValueError("action must be 'list' or 'download'.")
 
 
-@mcp.tool()
+@tool()
 async def verge3d_integration_snippets(
     app_name: str | None = None,
     embed_url: str | None = None,

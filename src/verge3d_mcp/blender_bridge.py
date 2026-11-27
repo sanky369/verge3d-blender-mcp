@@ -32,6 +32,19 @@ class BlenderBridgeError(RuntimeError):
     """Raised when Blender execution or the live bridge fails."""
 
 
+# Validation errors raised deliberately by our payloads: the message alone is enough.
+_EXPECTED_ERROR_TYPES = {"ValueError", "KeyError", "FileNotFoundError", "TypeError"}
+
+
+def _format_blender_error(resp: dict[str, Any]) -> str:
+    err = str(resp.get("error") or "Unknown Blender error.")
+    tb = str(resp.get("traceback") or "").strip()
+    if not tb or resp.get("error_type") in _EXPECTED_ERROR_TYPES:
+        return err
+    # Keep only the innermost frames; full tracebacks are mostly noise for agents.
+    return f"{err}\n" + "\n".join(tb.splitlines()[-6:])
+
+
 def _resolve_blend_path(
     config: Verge3DConfig,
     blend_path: str | None = None,
@@ -60,12 +73,23 @@ def _ensure_verge3d_preamble(config: Verge3DConfig) -> str:
         f"""\
         import bpy, json, math, os, sys, traceback
 
+        def _is_v3d_module_name(name):
+            # 'verge3d' (legacy add-on) or 'bl_ext.<repo>.verge3d' (Blender 4.2+ extension);
+            # must not match unrelated add-ons such as 'verge3d_mcp_bridge'.
+            return name == 'verge3d' or name.endswith('.verge3d')
+
+        def _v3d_submodule(sub):
+            for name, mod in list(sys.modules.items()):
+                if name.endswith('.' + sub) and _is_v3d_module_name(name[:-(len(sub) + 1)]):
+                    return mod
+            return None
+
         def _ensure_v3d():
             if hasattr(bpy.ops.export_scene, 'v3d_gltf') and hasattr(bpy.context.scene, 'v3d_export'):
                 return
             import addon_utils
             for mod in addon_utils.modules():
-                if 'verge3d' in mod.__name__.lower():
+                if _is_v3d_module_name(mod.__name__):
                     try:
                         bpy.ops.preferences.addon_enable(module=mod.__name__)
                     except Exception:
@@ -100,12 +124,43 @@ def ping_live_bridge(config: Verge3DConfig, timeout: float = 1.0) -> dict[str, A
             sock.sendall((json.dumps({"action": "ping"}) + "\n").encode("utf-8"))
             data = _recv_line(sock)
             resp = json.loads(data)
+            if not isinstance(resp, dict) or resp.get("bridge") != "verge3d_mcp_bridge":
+                raise ValueError("unexpected response")
             return {"connected": True, **resp}
     except OSError:
         return {
             "connected": False,
             "endpoint": f"{config.blender_bridge_host}:{config.blender_bridge_port}",
         }
+    except ValueError:
+        return {
+            "connected": False,
+            "endpoint": f"{config.blender_bridge_host}:{config.blender_bridge_port}",
+            "error": "Another service is listening on this port (not the Verge3D MCP bridge).",
+        }
+
+
+def _guard_open_in_live_blender(config: Verge3DConfig, blend: Path | None, will_save: bool) -> None:
+    """Refuse a headless save of a .blend that is currently open in the live Blender GUI.
+
+    Otherwise the background process overwrites the file underneath the user and their
+    next save in the GUI silently reverts (or conflicts with) the change.
+    """
+    if not (blend and will_save):
+        return
+    info = ping_live_bridge(config, timeout=0.5)
+    open_path = info.get("filepath") if info.get("connected") else None
+    if not open_path:
+        return
+    try:
+        same = Path(open_path).resolve() == blend.resolve()
+    except OSError:
+        same = False
+    if same:
+        raise BlenderBridgeError(
+            f"'{blend}' is open in the live Blender session. Use use_live_blender=True to edit it "
+            "there (then save from Blender), or pass save_blend=False for a non-persistent run."
+        )
 
 
 def _recv_line(sock: socket.socket) -> str:
@@ -127,8 +182,8 @@ def _run_in_live_bridge(config: Verge3DConfig, payload_code: str, timeout: float
         with socket.create_connection(
             (config.blender_bridge_host, config.blender_bridge_port), timeout=5.0
         ) as sock:
-            sock.settimeout(timeout)
-            req = json.dumps({"action": "execute", "code": full_code}) + "\n"
+            sock.settimeout(timeout + 5.0)
+            req = json.dumps({"action": "execute", "code": full_code, "timeout": timeout}) + "\n"
             sock.sendall(req.encode("utf-8"))
             raw = _recv_line(sock)
     except OSError as exc:
@@ -143,7 +198,7 @@ def _run_in_live_bridge(config: Verge3DConfig, payload_code: str, timeout: float
         raise BlenderBridgeError("Live Blender bridge returned empty response.")
     resp = json.loads(raw)
     if not resp.get("ok"):
-        raise BlenderBridgeError(resp.get("error", "Unknown live Blender bridge error."))
+        raise BlenderBridgeError(_format_blender_error(resp))
     return resp.get("result", {})
 
 
@@ -176,7 +231,7 @@ async def _run_in_headless_blender(
                 print({json.dumps(RESULT_END)})
             except Exception as _exc:
                 print({json.dumps(RESULT_BEGIN)})
-                print(json.dumps({{"ok": False, "error": str(_exc), "traceback": traceback.format_exc()}}))
+                print(json.dumps({{"ok": False, "error": str(_exc), "error_type": type(_exc).__name__, "traceback": traceback.format_exc()}}))
                 print({json.dumps(RESULT_END)})
             """
         )
@@ -215,9 +270,7 @@ async def _run_in_headless_blender(
             chunk = stdout.split(RESULT_BEGIN, 1)[1].split(RESULT_END, 1)[0].strip()
             parsed = json.loads(chunk)
             if not parsed.get("ok"):
-                raise BlenderBridgeError(
-                    f"{parsed.get('error')}\n{parsed.get('traceback', '')}".strip()
-                )
+                raise BlenderBridgeError(_format_blender_error(parsed))
             return parsed.get("result", {})
 
         raise BlenderBridgeError(
@@ -238,11 +291,17 @@ async def run_blender_payload(
     app_name: str | None = None,
     use_live_blender: bool = False,
     timeout: float = 300.0,
+    save_blend: bool = False,
 ) -> dict[str, Any]:
     """Dispatch payload to either live Blender bridge or headless Blender CLI."""
     if use_live_blender:
         return await asyncio.to_thread(_run_in_live_bridge, config, payload_code, timeout)
     resolved = _resolve_blend_path(config, blend_path=blend_path, app_name=app_name)
+    if resolved is None:
+        raise ValueError(
+            "Specify blend_path or app_name for headless Blender, or set use_live_blender=True."
+        )
+    await asyncio.to_thread(_guard_open_in_live_blender, config, resolved, save_blend)
     return await _run_in_headless_blender(config, payload_code, blend_path=resolved, timeout=timeout)
 
 
@@ -391,21 +450,25 @@ async def blender_export_scene(
             else:
                 raise ValueError(f"Unknown v3d_export property: {{k}}")
 
+        import time as _time
         out_path = {_py(str(out_file))}
+        _t0 = _time.time() - 2.0
         ret = getattr(bpy.ops.export_scene, {_py(op_name)})(filepath=out_path)
 
         if {_py(save_blend)} and bpy.data.filepath:
             bpy.ops.wm.save_mainfile()
 
+        candidates = [out_path, out_path + '.xz']
+        if {_py(fmt)} == 'gltf':
+            # Only .gltf exports write a separate binary buffer.
+            candidates += [os.path.splitext(out_path)[0] + '.bin', os.path.splitext(out_path)[0] + '.bin.xz']
         out_files = []
-        for candidate in (
-            out_path,
-            out_path + '.xz',
-            os.path.splitext(out_path)[0] + '.bin',
-            os.path.splitext(out_path)[0] + '.bin.xz',
-        ):
+        stale_files = []
+        for candidate in candidates:
             if os.path.isfile(candidate):
-                out_files.append({{'path': candidate, 'size_bytes': os.path.getsize(candidate)}})
+                entry = {{'path': candidate, 'size_bytes': os.path.getsize(candidate)}}
+                # Files not touched by this export are leftovers from earlier exports.
+                (out_files if os.path.getmtime(candidate) >= _t0 else stale_files).append(entry)
 
         _res = {{
             'exported': 'FINISHED' in ret,
@@ -413,13 +476,19 @@ async def blender_export_scene(
             'format': {_py(fmt)},
             'output_path': out_path,
             'output_files': out_files,
+            'stale_files_not_updated': stale_files,
             'applied_overrides': applied,
             'saved_blend': {_py(save_blend)} and bool(bpy.data.filepath),
         }}
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
 
 
@@ -433,7 +502,13 @@ async def blender_sneak_peek(
 ) -> dict[str, Any]:
     if not await client.ping():
         await client.start_server()
-    preview_dir = await client.get_preview_dir()
+    preview_dir = (await client.get_preview_dir()).resolve()
+    # Safety: only ever wipe App Manager's own temporary preview folder
+    # (tempfile.mkdtemp(prefix='verge3d_tmp_')/preview), never an arbitrary path.
+    if preview_dir.name != "preview" or not preview_dir.parent.name.startswith("verge3d_tmp_"):
+        raise BlenderBridgeError(
+            f"Refusing to clean unexpected Sneak Peek preview directory: {preview_dir}"
+        )
     shutil.rmtree(preview_dir, ignore_errors=True)
     preview_dir.mkdir(parents=True, exist_ok=True)
 
@@ -523,7 +598,12 @@ async def blender_configure_export(
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
 
 
@@ -579,26 +659,40 @@ async def blender_configure_camera(
             else:
                 raise ValueError(f"Unknown camera.v3d property: {{k}}")
 
+        view_updated = False
+        view_update_error = None
         if {_py(update_view)} and cam_obj and v3d.controls == 'ORBIT':
-            try:
-                import addon_utils
-                for mname in ('bl_ext.soft8soft.verge3d.utils', 'verge3d.utils'):
-                    if mname in sys.modules:
-                        sys.modules[mname].updateOrbitCameraView(cam_obj, bpy.context.scene)
-                        break
-            except Exception:
-                pass
+            _utils = _v3d_submodule('utils')
+            if _utils is None or not hasattr(_utils, 'updateOrbitCameraView'):
+                view_update_error = 'Verge3D utils module not found; camera view not re-oriented.'
+            else:
+                try:
+                    _utils.updateOrbitCameraView(cam_obj, bpy.context.scene)
+                    view_updated = True
+                except Exception as _e:
+                    view_update_error = str(_e)
 
         saved = False
         if {_py(save_blend)} and bpy.data.filepath:
             bpy.ops.wm.save_mainfile()
             saved = True
 
-        _res = {{'camera': cam_data.name, 'applied': applied, 'saved_blend': saved}}
+        _res = {{
+            'camera': cam_data.name,
+            'applied': applied,
+            'view_updated': view_updated,
+            'view_update_error': view_update_error,
+            'saved_blend': saved,
+        }}
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
 
 
@@ -664,7 +758,12 @@ async def blender_configure_object(
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
 
 
@@ -724,7 +823,12 @@ async def blender_configure_material(
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
 
 
@@ -787,7 +891,12 @@ async def blender_configure_light(
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
 
 
@@ -860,13 +969,74 @@ async def blender_add_clipping_plane(
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )
+
+
+# Port of the Verge3D add-on's reexport.applySceneFixes() (addons/verge3d/reexport.py),
+# extended to report every change it makes.
+_SCENE_FIXES_CODE = textwrap.dedent(
+    """\
+    def _node_trees(tree, seen=None):
+        seen = set() if seen is None else seen
+        if tree is None or tree.as_pointer() in seen:
+            return []
+        seen.add(tree.as_pointer())
+        out = [tree]
+        for n in tree.nodes:
+            if n.type == 'GROUP' and getattr(n, 'node_tree', None):
+                out += _node_trees(n.node_tree, seen)
+        return out
+
+    def _apply_scene_fixes():
+        fixes = []
+        for mat in bpy.data.materials:
+            if not (mat.use_nodes and mat.node_tree):
+                continue
+            for tree in _node_trees(mat.node_tree):
+                has_disable_shadow = False
+                removed = set()
+                for node in tree.nodes:
+                    if node.type == 'BSDF_PRINCIPLED' and node.distribution != 'GGX':
+                        node.distribution = 'GGX'
+                        fixes.append(f'Set GGX in {mat.name}:{tree.name}:{node.name}')
+                    if node.type == 'MIX_SHADER' and node.label == 'Disable Shadow':
+                        has_disable_shadow = True
+                        removed.add(node)
+                        for sock in node.inputs:
+                            if sock != node.inputs[1]:
+                                for link in sock.links:
+                                    removed.add(link.from_node)
+                        for sock in node.outputs:
+                            for link in sock.links:
+                                removed.add(link.to_node)
+                if has_disable_shadow:
+                    for node in list(removed):
+                        tree.nodes.remove(node)
+                    for node in tree.nodes:
+                        if node.type == 'OUTPUT_MATERIAL' and node.target != 'ALL':
+                            node.target = 'ALL'
+                    fixes.append(f'Removed Disable Shadow node setup from {mat.name}:{tree.name}')
+        for world in bpy.data.worlds:
+            if getattr(world, 'sun_threshold', 0) != 0:
+                world.sun_threshold = 0
+                fixes.append(f'Disabled sun threshold on world {world.name}')
+        return fixes
+    """
+)
+
+_REEXPORT_SKIP_DIRS = {"node_modules", ".git", "v3d_app_data", "library_backup", "__pycache__"}
 
 
 async def blender_scene_maintenance(
     config: Verge3DConfig,
     apply_fixes: bool = True,
+    reexport: bool = False,
     reexport_folder: str | None = None,
     app_name: str | None = None,
     blend_path: str | None = None,
@@ -875,82 +1045,78 @@ async def blender_scene_maintenance(
     use_live_blender: bool = False,
 ) -> dict[str, Any]:
     """Apply Verge3D scene fixes and/or batch re-export .blend files in a folder or app."""
-    if reexport_folder or (app_name and not blend_path and not use_live_blender):
-        target_dir = (
-            Path(reexport_folder).expanduser().resolve()
-            if reexport_folder
-            else resolve_app_dir(config, app_name)  # type: ignore[arg-type]
-        )
+    if reexport_folder or reexport:
+        if reexport_folder:
+            target_dir = Path(reexport_folder).expanduser().resolve()
+        elif app_name:
+            target_dir = resolve_app_dir(config, app_name)
+        else:
+            raise ValueError("reexport=True requires app_name or reexport_folder.")
         if not target_dir.is_dir():
             raise FileNotFoundError(f"Target folder not found: {target_dir}")
-        blends = sorted(target_dir.rglob("*.blend"))
+        blends = sorted(
+            p
+            for p in target_dir.rglob("*.blend")
+            if not any(part in _REEXPORT_SKIP_DIRS for part in p.relative_to(target_dir).parts)
+        )
         results = []
         for bf in blends:
             existing_gltf = bf.with_suffix(".gltf")
             existing_glb = bf.with_suffix(".glb")
-            if force_glb:
-                fmt = "glb"
-                out_p = existing_glb
-            elif existing_glb.is_file() and not existing_gltf.is_file():
-                fmt = "glb"
-                out_p = existing_glb
+            if force_glb or (existing_glb.is_file() and not existing_gltf.is_file()):
+                fmt, out_p = "glb", existing_glb
             else:
-                fmt = "gltf"
-                out_p = existing_gltf
+                fmt, out_p = "gltf", existing_gltf
 
-            code = textwrap.dedent(
+            code = _SCENE_FIXES_CODE + textwrap.dedent(
                 f"""\
-                fixes = []
-                if {_py(apply_fixes)}:
-                    for mat in bpy.data.materials:
-                        if mat.use_nodes and mat.node_tree:
-                            for node in mat.node_tree.nodes:
-                                if node.type == 'BSDF_PRINCIPLED' and getattr(node, 'distribution', 'GGX') != 'GGX':
-                                    node.distribution = 'GGX'
-                                    fixes.append(f'Set GGX on {{mat.name}}:{{node.name}}')
-                    for world in bpy.data.worlds:
-                        if getattr(world, 'sun_threshold', 0) != 0:
-                            world.sun_threshold = 0
-                            fixes.append(f'Reset sun_threshold on {{world.name}}')
-
+                fixes = _apply_scene_fixes() if {_py(apply_fixes)} else []
                 op_name = 'v3d_glb' if {_py(fmt)} == 'glb' else 'v3d_gltf'
                 ret = getattr(bpy.ops.export_scene, op_name)(filepath={_py(str(out_p))})
-                if {_py(save_blend)} and bpy.data.filepath:
+                saved = False
+                if {_py(save_blend)} and fixes and bpy.data.filepath:
                     bpy.ops.wm.save_mainfile()
+                    saved = True
                 _res = {{
                     'blend': {_py(str(bf))},
                     'output': {_py(str(out_p))},
                     'exported': 'FINISHED' in ret,
                     'fixes': fixes,
+                    'saved_blend': saved,
                 }}
                 """
             )
-            r = await _run_in_headless_blender(config, code, blend_path=bf)
+            try:
+                await asyncio.to_thread(_guard_open_in_live_blender, config, bf, save_blend)
+                r = await _run_in_headless_blender(config, code, blend_path=bf)
+            except BlenderBridgeError as exc:
+                r = {"blend": str(bf), "exported": False, "error": str(exc)}
             results.append(r)
-        return {"folder": str(target_dir), "processed_count": len(results), "results": results}
+        return {
+            "folder": str(target_dir),
+            "processed_count": len(results),
+            "failed_count": sum(1 for r in results if not r.get("exported")),
+            "results": results,
+        }
 
-    code = textwrap.dedent(
+    if not (blend_path or app_name or use_live_blender):
+        raise ValueError("Specify blend_path, app_name, use_live_blender=True, or reexport_folder.")
+
+    code = _SCENE_FIXES_CODE + textwrap.dedent(
         f"""\
-        fixes = []
-        if {_py(apply_fixes)}:
-            for mat in bpy.data.materials:
-                if mat.use_nodes and mat.node_tree:
-                    for node in mat.node_tree.nodes:
-                        if node.type == 'BSDF_PRINCIPLED' and getattr(node, 'distribution', 'GGX') != 'GGX':
-                            node.distribution = 'GGX'
-                            fixes.append(f'Set GGX on {{mat.name}}:{{node.name}}')
-            for world in bpy.data.worlds:
-                if getattr(world, 'sun_threshold', 0) != 0:
-                    world.sun_threshold = 0
-                    fixes.append(f'Reset sun_threshold on {{world.name}}')
-
+        fixes = _apply_scene_fixes() if {_py(apply_fixes)} else []
         saved = False
-        if {_py(save_blend)} and bpy.data.filepath:
+        if {_py(save_blend)} and fixes and bpy.data.filepath:
             bpy.ops.wm.save_mainfile()
             saved = True
-        _res = {{'fixes': fixes, 'saved_blend': saved}}
+        _res = {{'blend': bpy.data.filepath, 'fixes': fixes, 'saved_blend': saved}}
         """
     )
     return await run_blender_payload(
-        config, code, blend_path=blend_path, app_name=app_name, use_live_blender=use_live_blender
+        config,
+        code,
+        blend_path=blend_path,
+        app_name=app_name,
+        use_live_blender=use_live_blender,
+        save_blend=save_blend,
     )

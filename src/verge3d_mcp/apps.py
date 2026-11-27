@@ -41,6 +41,23 @@ def _find_main_file(app_name: str, files: list[Path]) -> Path | None:
     )
 
 
+def _sort_htmls(app_name: str, files: list[Path]) -> list[Path]:
+    """Order HTML files like App Manager's sortHTMLs: index files first, then the file
+    whose name best matches the app name, then the rest."""
+    indices = sorted(f for f in files if "index.htm" in f.name)
+    others = [f for f in files if "index.htm" not in f.name]
+    others.sort(key=lambda f: (-difflib.SequenceMatcher(None, f.name, app_name).ratio(), str(f)))
+    return indices + others
+
+
+def _find_puzzles_html(app_name: str, htmls: list[Path]) -> Path | None:
+    """App Manager opens the Puzzles editor on the first Puzzles-based HTML file."""
+    for h in _sort_htmls(app_name, htmls):
+        if _has_marker(h, "__V3D_PUZZLES__"):
+            return h
+    return None
+
+
 def _has_marker(path: Path, marker: str) -> bool:
     try:
         return marker in path.read_text(encoding="latin_1", errors="ignore")
@@ -98,10 +115,8 @@ def list_local_apps(config: Verge3DConfig) -> list[dict[str, Any]]:
         maxs = sorted(p for p in all_files if p.suffix.lower() == ".max")
         mayas = sorted(p for p in all_files if p.suffix.lower() in {".ma", ".mb"})
 
-        logic_xml = entry / "visual_logic.xml"
-        has_puzzles = logic_xml.is_file() or any(
-            _has_marker(h, "__V3D_PUZZLES__") for h in htmls
-        )
+        puzzles_html = _find_puzzles_html(entry.name, htmls)
+        has_puzzles = puzzles_html is not None
         main_html = _find_main_file(entry.name, htmls)
 
         app_item: dict[str, Any] = {
@@ -122,8 +137,8 @@ def list_local_apps(config: Verge3DConfig) -> list[dict[str, Any]]:
                     else None
                 ),
                 "puzzles": (
-                    f"{base_url}/applications/{entry.name}/{main_html.relative_to(entry).as_posix()}?logic=visual_logic.xml"
-                    if (main_html and has_puzzles)
+                    f"{base_url}/applications/{entry.name}/{puzzles_html.relative_to(entry).as_posix()}?logic=visual_logic.xml"
+                    if puzzles_html
                     else None
                 ),
             },
@@ -176,6 +191,7 @@ def get_app_details(config: Verge3DConfig, app_name: str) -> dict[str, Any]:
     )
 
     main_html = _find_main_file(app_name, htmls)
+    puzzles_html = _find_puzzles_html(app_name, htmls)
     template_js = [p for p in jss if _has_marker(p, "__V3D_TEMPLATE__")]
     main_js = _find_main_file(app_name, template_js or jss)
     template_css = [p for p in csss if _has_marker(p, "__V3D_TEMPLATE__")]
@@ -230,8 +246,8 @@ def get_app_details(config: Verge3DConfig, app_name: str) -> dict[str, Any]:
                 else None
             ),
             "puzzles_editor": (
-                f"{base_url}/applications/{app_name}/{main_html.relative_to(app_dir).as_posix()}?logic=visual_logic.xml"
-                if (main_html and (app_dir / "visual_logic.xml").is_file())
+                f"{base_url}/applications/{app_name}/{puzzles_html.relative_to(app_dir).as_posix()}?logic=visual_logic.xml"
+                if puzzles_html
                 else None
             ),
             "player_gltf": (

@@ -113,7 +113,7 @@ def test_puzzles_xml_summary():
 def test_gltf_glb_and_lzma_roundtrip(tmp_path: Path):
     sample_gltf = {
         "asset": {"version": "2.0", "generator": "Verge3D for Blender"},
-        "extensionsUsed": ["S8S_v3d_lights", "S8S_v3d_camera_data"],
+        "extensionsUsed": ["S8S_v3d_lights", "S8S_v3d_camera"],
         "scenes": [{"nodes": [0, 1]}],
         "nodes": [
             {"name": "HeroMesh", "mesh": 0},
@@ -126,14 +126,14 @@ def test_gltf_glb_and_lzma_roundtrip(tmp_path: Path):
                 "name": "MainCamera",
                 "type": "perspective",
                 "extensions": {
-                    "S8S_v3d_camera_data": {"controls": "ORBIT", "orbitTarget": [0, 0, 0]}
+                    "S8S_v3d_camera": {"controls": "ORBIT", "orbitTarget": [0, 0, 0]}
                 },
             }
         ],
         "animations": [{"name": "OpenDoor", "channels": [{}], "samplers": [{}]}],
         "extensions": {
             "S8S_v3d_lights": {
-                "lights": [{"name": "Sun", "type": "directional", "intensity": 2.0, "useShadow": True}]
+                "lights": [{"name": "Sun", "type": "directional", "intensity": 2.0, "shadow": {"enabled": True}}]
             }
         },
     }

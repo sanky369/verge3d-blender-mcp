@@ -130,19 +130,55 @@ async def save_app_puzzles(
     config: Verge3DConfig,
     app_name: str,
     xml_content: str,
-    js_content: str,
+    js_content: str | None = None,
     xml_filename: str = "visual_logic.xml",
     js_filename: str = "visual_logic.js",
 ) -> dict[str, Any]:
-    """Validate XML and save visual_logic.xml + visual_logic.js via App Manager (creating backups)."""
-    # Validate XML well-formedness first
-    ET.fromstring(xml_content)
-    # Ensure app exists
-    resolve_app_dir(config, app_name)
+    """Validate XML and save visual_logic.xml (+ optionally visual_logic.js) via App Manager."""
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError as exc:
+        raise ValueError(f"xml_content is not well-formed XML: {exc}") from exc
+    if _strip_ns(root.tag) != "xml":
+        raise ValueError("xml_content must be a Puzzles document whose root element is <xml>.")
+
+    for label, fname, ext in (("xml_filename", xml_filename, ".xml"), ("js_filename", js_filename, ".js")):
+        if (
+            not fname
+            or "/" in fname
+            or "\\" in fname
+            or fname in {".", ".."}
+            or not fname.lower().endswith(ext)
+        ):
+            raise ValueError(f"{label} must be a plain '*{ext}' file name inside the app folder.")
+
+    app_dir = resolve_app_dir(config, app_name)
+    js_path = app_dir / js_filename
+    keep_js = js_content is None
+    if keep_js:
+        # App Manager always rewrites the JS file, so resend the current content unchanged.
+        js_content = js_path.read_text(encoding="utf-8") if js_path.is_file() else ""
 
     xml_url = f"/applications/{app_name}/{xml_filename}"
     code_url = f"/applications/{app_name}/{js_filename}"
-    return await client.save_puzzles(xml_url, xml_content, code_url, js_content)
+    res = await client.save_puzzles(xml_url, xml_content, code_url, js_content or "")
+    res["js_updated"] = not keep_js
+    if keep_js:
+        main_html = next(
+            (p.name for p in sorted(app_dir.glob("*.html")) if "__V3D_PUZZLES__" in
+             p.read_text(encoding="latin_1", errors="ignore")),
+            None,
+        )
+        res["puzzles_editor_url"] = (
+            f"{config.app_manager_url}/applications/{app_name}/{main_html}?logic={xml_filename}"
+            if main_html
+            else None
+        )
+        res["next_step"] = (
+            "visual_logic.js was left unchanged. Open puzzles_editor_url and click Save so the "
+            "Puzzles editor compiles the new XML into JS."
+        )
+    return res
 
 
 def restore_puzzles_backup(
@@ -297,7 +333,22 @@ async def manage_puzzles_plugins(
     if action == "create":
         if not init_plug_content.strip():
             raise ValueError("init_plug_content is required to create a Puzzles plugin.")
-        plugin_dir.mkdir(parents=True, exist_ok=True)
+        if plugin_dir.parent != plugins_dir.resolve():
+            raise ValueError(f"Invalid plugin_name: '{plugin_name}'")
+        # App Manager only loads plugins from <verge3d_root>/puzzles/plugins
+        # (server.py PuzzlesPluginHandler), which is often read-only (e.g. Program Files).
+        try:
+            plugin_dir.mkdir(parents=True, exist_ok=True)
+            probe = plugin_dir / ".v3d_mcp_write_test"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Cannot write to {plugins_dir}. Verge3D only loads Puzzles plugins from this "
+                "folder; it is read-only for the current user (typical for C:\\Program Files). "
+                "Run the MCP server with permission to write there, grant your user write access "
+                "to that folder, or install Verge3D in a user-writable location and set VERGE3D_ROOT."
+            ) from exc
         (plugin_dir / "init.plug").write_text(init_plug_content, encoding="utf-8", newline="\n")
         written_blocks: list[str] = []
         for bname, bcontent in (blocks or {}).items():

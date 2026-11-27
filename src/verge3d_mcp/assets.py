@@ -104,12 +104,14 @@ def inspect_gltf_asset(
     v3d_lights: list[dict[str, Any]] = []
     if "S8S_v3d_lights" in root_exts:
         for lt in root_exts["S8S_v3d_lights"].get("lights", []):
+            shadow = lt.get("shadow") or {}
             v3d_lights.append(
                 {
                     "name": lt.get("name"),
                     "type": lt.get("type"),
                     "intensity": lt.get("intensity"),
-                    "useShadow": lt.get("useShadow"),
+                    "shadow_enabled": shadow.get("enabled"),
+                    "shadow_map_size": shadow.get("mapSize"),
                 }
             )
     elif "KHR_lights_punctual" in root_exts:
@@ -128,13 +130,16 @@ def inspect_gltf_asset(
     # Summarize cameras
     cam_summary = []
     for c in cameras:
-        c_ext = c.get("extensions", {}).get("S8S_v3d_camera_data", {})
+        c_ext = c.get("extensions", {}).get("S8S_v3d_camera", {})
         cam_summary.append(
             {
                 "name": c.get("name"),
                 "type": c.get("type"),
                 "controls": c_ext.get("controls"),
                 "orbit_target": c_ext.get("orbitTarget"),
+                "orbit_min_distance": c_ext.get("orbitMinDistance"),
+                "orbit_max_distance": c_ext.get("orbitMaxDistance"),
+                "enable_pan": c_ext.get("enablePan"),
             }
         )
 
@@ -186,7 +191,10 @@ def inspect_gltf_asset(
         "asset": gltf.get("asset", {}),
         "extensions_used": extensions_used,
         "extensions_required": extensions_required,
-        "verge3d_extensions": sorted(k for k in root_exts.keys() if k.startswith("S8S_")),
+        "verge3d_extensions": sorted(
+            {k for k in extensions_used if k.startswith("S8S_")}
+            | {k for k in root_exts.keys() if k.startswith("S8S_")}
+        ),
         "counts": {
             "scenes": len(gltf.get("scenes", [])),
             "nodes": len(nodes),

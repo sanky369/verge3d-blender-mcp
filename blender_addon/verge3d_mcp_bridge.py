@@ -5,6 +5,10 @@ and click "Start Verge3D MCP Bridge" in the 3D Viewport N-panel ("Verge3D MCP" t
 verge3d-mcp control your live open Blender session on 127.0.0.1:9877.
 
 Note: Headless Blender CLI mode in verge3d-mcp works without this add-on.
+
+Security: while running, the bridge executes any Python code sent to 127.0.0.1:<port>
+inside Blender, with no authentication. It only listens on the loopback interface, but
+any program running on this computer can use it. Stop the bridge when you are not using it.
 """
 
 bl_info = {
@@ -63,11 +67,20 @@ def _handle_client(conn: socket.socket) -> None:
 
         if action == "execute":
             code = req.get("code", "")
+            try:
+                timeout = max(1.0, min(float(req.get("timeout", 300.0)), 3600.0))
+            except (TypeError, ValueError):
+                timeout = 300.0
             done_evt = threading.Event()
             box = {}
             _task_queue.put((code, done_evt, box))
-            done_evt.wait(timeout=300.0)
-            resp = box.get("resp", {"ok": False, "error": "Execution timed out in Blender main thread."})
+            if not done_evt.wait(timeout=timeout):
+                # Too late to cancel safely: mark so the main thread skips it if still queued.
+                box["cancelled"] = True
+            resp = box.get(
+                "resp",
+                {"ok": False, "error": f"Execution did not finish in Blender within {timeout:.0f}s."},
+            )
             conn.sendall((json.dumps(resp, default=str) + "\n").encode("utf-8"))
             return
 
@@ -102,6 +115,9 @@ def _main_thread_pump() -> float | None:
             code, done_evt, box = _task_queue.get_nowait()
         except queue.Empty:
             break
+        if box.get("cancelled"):
+            done_evt.set()
+            continue
         try:
             ns = {"bpy": bpy, "_res": None}
             exec(compile(code, "<verge3d_mcp>", "exec"), ns, ns)
@@ -110,6 +126,7 @@ def _main_thread_pump() -> float | None:
             box["resp"] = {
                 "ok": False,
                 "error": str(exc),
+                "error_type": type(exc).__name__,
                 "traceback": traceback.format_exc(),
             }
         finally:
